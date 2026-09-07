@@ -2,11 +2,20 @@
   'use strict';
 
   const MAGIC = 'LEEKBD01';
+  const FILE_MAGIC = 'LEEKFL01';
   const REMEMBER_DURATION = 24 * 60 * 60 * 1000;
   const AUTH_DB = 'lee-security-dictionary';
   const AUTH_STORE = 'auth';
   const decoder = new TextDecoder();
-  const state = { payload: null, docsById: new Map(), attachmentsById: new Map(), snippets: null, failedAttempts: 0 };
+  const state = {
+    payload: null,
+    key: null,
+    docsById: new Map(),
+    attachmentsById: new Map(),
+    attachmentData: new Map(),
+    snippets: null,
+    failedAttempts: 0
+  };
   const $ = (selector) => document.querySelector(selector);
   const unlockView = $('#unlock-view');
   const appView = $('#app-view');
@@ -300,11 +309,30 @@
     }
   };
 
-  const downloadAttachment = (id) => {
+  const loadAttachmentBytes = async (attachment) => {
+    if (state.attachmentData.has(attachment.id)) return state.attachmentData.get(attachment.id);
+    if (!state.key || !attachment.file) throw new Error('文件解密信息无效。');
+    const response = await fetch(`./${attachment.file}?v=${encodeURIComponent(state.payload.generatedAt)}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error('加密文件尚未部署，请稍后重试。');
+    const encrypted = new Uint8Array(await response.arrayBuffer());
+    if (encrypted.length < 37 || decoder.decode(encrypted.slice(0, 8)) !== FILE_MAGIC) throw new Error('文件格式无效。');
+    const plain = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: encrypted.slice(8, 20) },
+      state.key,
+      encrypted.slice(20)
+    ));
+    if (plain.length !== attachment.size) throw new Error('文件大小校验失败。');
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', plain))]
+      .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    if (hash !== attachment.sha256) throw new Error('文件完整性校验失败。');
+    state.attachmentData.set(attachment.id, plain);
+    return plain;
+  };
+
+  const downloadAttachment = async (id) => {
     const attachment = state.attachmentsById.get(id);
     if (!attachment) return renderNotFound();
-    const binary = atob(attachment.data);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const bytes = await loadAttachmentBytes(attachment);
     const url = URL.createObjectURL(new Blob([bytes], { type: attachment.mime }));
     const link = document.createElement('a');
     link.href = url;
@@ -317,11 +345,6 @@
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  };
-
-  const attachmentBytes = (attachment) => {
-    const binary = atob(attachment.data);
-    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
   };
 
   const renderFileCards = () => {
@@ -351,15 +374,10 @@
     window.scrollTo({ top: 0 });
   };
 
-  const renderFile = (id) => {
+  const renderFile = async (id) => {
     const attachment = state.attachmentsById.get(id);
     if (!attachment) return renderNotFound();
     renderSidebar('全部文件');
-    let body = '<div class="binary-file">该文件不是文本格式，可下载后使用对应应用打开。</div>';
-    if (attachment.text) {
-      const value = decoder.decode(attachmentBytes(attachment));
-      body = `<pre class="file-content"><code>${escapeHtml(value)}</code></pre>`;
-    }
     content.innerHTML = `
       <article>
         <header class="doc-header">
@@ -369,11 +387,22 @@
         </header>
         <div class="file-viewer">
           <div class="file-actions"><div>${escapeHtml(attachment.relativePath)}</div><div>${attachment.text ? `<button type="button" data-copy-file="${attachment.id}">复制全文</button>` : ''} <button type="button" data-download-file="${attachment.id}">下载原文件</button></div></div>
-          ${body}
+          <div class="binary-file" id="file-load-status">正在解密并校验文件…</div>
         </div>
       </article>`;
     content.focus({ preventScroll: true });
     window.scrollTo({ top: 0 });
+    try {
+      const bytes = await loadAttachmentBytes(attachment);
+      if (!location.hash.endsWith(`/file/${id}`) && !location.hash.endsWith(`/attachment/${id}`)) return;
+      const status = $('#file-load-status');
+      if (!status) return;
+      if (attachment.text) status.outerHTML = `<pre class="file-content"><code>${escapeHtml(decoder.decode(bytes))}</code></pre>`;
+      else status.textContent = '文件已完成解密与完整性校验，可下载后使用对应应用打开。';
+    } catch (error) {
+      const status = $('#file-load-status');
+      if (status) status.textContent = `文件打开失败：${error.message}`;
+    }
   };
 
   const route = () => {
@@ -414,12 +443,13 @@
       <a class="search-result" href="#/doc/${doc.id}"><strong>${escapeHtml(doc.title)}</strong><span>${escapeHtml(doc.category)} · ${escapeHtml(doc.description)}</span></a>`).join('') : '<div class="empty">没有找到匹配内容</div>';
   };
 
-  const activatePayload = (payload) => {
+  const activatePayload = (payload, key) => {
     state.payload = payload;
+    state.key = key;
     state.docsById = new Map(payload.documents.map((doc) => [doc.id, doc]));
     state.attachmentsById = new Map(payload.attachments.map((item) => [item.id, item]));
+    state.attachmentData = new Map();
     state.snippets = null;
-    collectSnippets();
     passwordInput.value = '';
     unlockView.hidden = true;
     appView.hidden = false;
@@ -439,7 +469,7 @@
       } else {
         try { await clearRememberedAuth(); } catch { /* Unlock should still succeed. */ }
       }
-      activatePayload(result.payload);
+      activatePayload(result.payload, result.key);
     } catch (error) {
       state.failedAttempts += 1;
       const wait = Math.min(state.failedAttempts * 900, 5000);
@@ -467,7 +497,7 @@
     try {
       const bundle = await getBundle();
       if (remembered.bundleId !== bundle.id) throw new Error('Knowledge bundle changed.');
-      activatePayload(await decryptWithKey(remembered.key, bundle));
+      activatePayload(await decryptWithKey(remembered.key, bundle), remembered.key);
     } catch {
       try { await clearRememberedAuth(); } catch { /* Ignore unavailable storage. */ }
       passwordInput.focus();
@@ -521,7 +551,7 @@
       const attachment = state.attachmentsById.get(fileCopy.dataset.copyFile);
       if (!attachment?.text) return;
       try {
-        await navigator.clipboard.writeText(decoder.decode(attachmentBytes(attachment)));
+        await navigator.clipboard.writeText(decoder.decode(await loadAttachmentBytes(attachment)));
         fileCopy.textContent = '已复制';
         setTimeout(() => { fileCopy.textContent = '复制全文'; }, 1600);
       } catch {
@@ -531,7 +561,18 @@
     }
     const fileDownload = event.target.closest('[data-download-file]');
     if (fileDownload) {
-      downloadAttachment(fileDownload.dataset.downloadFile);
+      fileDownload.disabled = true;
+      const originalLabel = fileDownload.textContent;
+      fileDownload.textContent = '准备中…';
+      try {
+        await downloadAttachment(fileDownload.dataset.downloadFile);
+      } catch {
+        fileDownload.textContent = '下载失败';
+        setTimeout(() => { fileDownload.textContent = originalLabel; }, 1600);
+      } finally {
+        fileDownload.disabled = false;
+        if (fileDownload.textContent === '准备中…') fileDownload.textContent = originalLabel;
+      }
       return;
     }
     const button = event.target.closest('[data-snippet-index]');

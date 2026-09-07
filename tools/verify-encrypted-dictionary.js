@@ -7,6 +7,8 @@ const zlib = require('node:zlib');
 const { JSDOM } = require('jsdom');
 
 const bundlePath = path.resolve(__dirname, '..', 'source', 'dictionary', 'knowledge.enc');
+const dictionaryRoot = path.dirname(bundlePath);
+const FILE_MAGIC = 'LEEKFL01';
 const password = process.env.DICTIONARY_PASSWORD || '';
 
 if (!password) {
@@ -26,20 +28,31 @@ const decrypt = (bundle, secret) => {
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(tag);
   const compressed = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-  key.fill(0);
-  return JSON.parse(zlib.gunzipSync(compressed).toString('utf8'));
+  return { payload: JSON.parse(zlib.gunzipSync(compressed).toString('utf8')), key };
+};
+
+const decryptAttachment = (file, key) => {
+  const encrypted = fs.readFileSync(file);
+  if (encrypted.subarray(0, 8).toString('ascii') !== FILE_MAGIC) throw new Error(`Invalid encrypted file header: ${file}`);
+  const iv = encrypted.subarray(8, 20);
+  const encryptedAndTag = encrypted.subarray(20);
+  const data = encryptedAndTag.subarray(0, -16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(encryptedAndTag.subarray(-16));
+  return Buffer.concat([decipher.update(data), decipher.final()]);
 };
 
 try {
   const bundle = fs.readFileSync(bundlePath);
-  const payload = decrypt(bundle, password);
+  const { payload, key } = decrypt(bundle, password);
   const ids = new Set(payload.documents.map((doc) => doc.id));
   const attachmentIds = new Set(payload.attachments.map((item) => item.id));
   if (payload.documents.length < 100) throw new Error(`Expected at least 100 documents, got ${payload.documents.length}.`);
   if (ids.size !== payload.documents.length) throw new Error('Duplicate document IDs found.');
   if (attachmentIds.size !== payload.attachments.length) throw new Error('Duplicate attachment IDs found.');
   for (const attachment of payload.attachments) {
-    const data = Buffer.from(attachment.data, 'base64');
+    if (!/^files\/[a-f0-9]{16}\.enc$/.test(attachment.file || '')) throw new Error(`Invalid attachment path: ${attachment.relativePath}`);
+    const data = decryptAttachment(path.join(dictionaryRoot, ...attachment.file.split('/')), key);
     if (data.length !== attachment.size) throw new Error(`Attachment size mismatch: ${attachment.relativePath}`);
     if (crypto.createHash('sha256').update(data).digest('hex') !== attachment.sha256) throw new Error(`Attachment hash mismatch: ${attachment.relativePath}`);
   }
@@ -62,9 +75,13 @@ try {
   if (bundle.includes(Buffer.from('SQL 注入'))) throw new Error('Plaintext marker found in encrypted bundle.');
 
   let wrongPasswordRejected = false;
-  try { decrypt(bundle, `${password}-wrong`); } catch { wrongPasswordRejected = true; }
+  try {
+    const wrong = decrypt(bundle, `${password}-wrong`);
+    wrong.key.fill(0);
+  } catch { wrongPasswordRejected = true; }
   if (!wrongPasswordRejected) throw new Error('Wrong password was not rejected.');
 
+  key.fill(0);
   console.log(`Encrypted dictionary verified: ${payload.documents.length} documents, ${payload.attachments.length} attachments, wrong password rejected.`);
 } catch (error) {
   console.error(`Encrypted dictionary verification failed: ${error.message}`);

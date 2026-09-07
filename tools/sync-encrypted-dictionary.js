@@ -12,10 +12,12 @@ const projectRoot = path.resolve(__dirname, '..');
 const sourceRoot = path.resolve(process.env.KNOWLEDGE_SOURCE || 'C:\\Users\\pc\\Desktop\\Helpme!');
 const outputRoot = path.join(projectRoot, 'source', 'dictionary');
 const outputFile = path.join(outputRoot, 'knowledge.enc');
+const encryptedFilesRoot = path.join(outputRoot, 'files');
 const mode = process.argv.includes('--check') ? 'check' : 'sync';
 const password = process.env.DICTIONARY_PASSWORD || '';
 
 const MAGIC = Buffer.from('LEEKBD01', 'ascii');
+const FILE_MAGIC = Buffer.from('LEEKFL01', 'ascii');
 const KDF_ITERATIONS = 600000;
 const EXCLUDED_DIRECTORIES = new Set(['.git', '__pycache__', 'node_modules']);
 const TEXT_EXTENSIONS = new Set(['.txt', '.log', '.pem', '.py', '.js', '.json', '.html', '.css', '.bat', '.cmd', '.sh', '.xml', '.yml', '.yaml', '.ini', '.conf']);
@@ -207,7 +209,7 @@ const collectKnowledge = () => {
         '.js': 'text/javascript', '.json': 'application/json', '.html': 'text/html', '.css': 'text/css',
         '.bat': 'text/plain', '.cmd': 'text/plain', '.sh': 'text/x-shellscript', '.xml': 'application/xml'
       }[extension] || 'application/octet-stream',
-      data: data.toString('base64')
+      data
     };
   });
 
@@ -232,8 +234,14 @@ const encryptPayload = (payload, secret) => {
   const tag = cipher.getAuthTag();
   const iterations = Buffer.allocUnsafe(4);
   iterations.writeUInt32BE(KDF_ITERATIONS);
-  key.fill(0);
-  return { buffer: Buffer.concat([MAGIC, iterations, salt, iv, encrypted, tag]), plainBytes: compressed.length };
+  return { buffer: Buffer.concat([MAGIC, iterations, salt, iv, encrypted, tag]), plainBytes: compressed.length, key };
+};
+
+const encryptFile = (data, key) => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
+  return Buffer.concat([FILE_MAGIC, iv, encrypted, cipher.getAuthTag()]);
 };
 
 const main = () => {
@@ -255,19 +263,38 @@ const main = () => {
   if (mode === 'check') return;
   if (password.length < 16) throw new Error('DICTIONARY_PASSWORD 至少需要 16 个字符。密码不会被写入仓库。');
 
+  const attachmentMetadata = result.attachments.map(({ data, ...item }) => ({
+    ...item,
+    file: `files/${item.id}.enc`
+  }));
   const payload = {
     version: 1,
     generatedAt: new Date().toISOString(),
     sourceName: 'Lee Security Dictionary',
     documents: result.documents,
-    attachments: result.attachments
+    attachments: attachmentMetadata
   };
   const encrypted = encryptPayload(payload, password);
   fs.mkdirSync(outputRoot, { recursive: true });
   const temporaryFile = `${outputFile}.tmp`;
   fs.writeFileSync(temporaryFile, encrypted.buffer);
   fs.renameSync(temporaryFile, outputFile);
+  fs.mkdirSync(encryptedFilesRoot, { recursive: true });
+  const expectedFiles = new Set();
+  for (const attachment of result.attachments) {
+    const name = `${attachment.id}.enc`;
+    expectedFiles.add(name);
+    const destination = path.join(encryptedFilesRoot, name);
+    const temporaryAttachment = `${destination}.tmp`;
+    fs.writeFileSync(temporaryAttachment, encryptFile(attachment.data, encrypted.key));
+    fs.renameSync(temporaryAttachment, destination);
+  }
+  for (const name of fs.readdirSync(encryptedFilesRoot)) {
+    if (name.endsWith('.enc') && !expectedFiles.has(name)) fs.unlinkSync(path.join(encryptedFilesRoot, name));
+  }
+  encrypted.key.fill(0);
   console.log(`加密包：${toPosix(path.relative(projectRoot, outputFile))}`);
+  console.log(`独立加密文件：${result.attachments.length} 个`);
   console.log(`压缩后明文：${encrypted.plainBytes} bytes；加密包：${encrypted.buffer.length} bytes`);
 };
 
