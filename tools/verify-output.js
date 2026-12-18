@@ -81,7 +81,7 @@ for (const htmlFile of htmlFiles) {
   const pageRelativePath = path.relative(publicRoot, htmlFile).split(path.sep).join('/');
   const pageUrl = new URL(pageRelativePath.endsWith('index.html')
     ? `/${pageRelativePath.slice(0, -'index.html'.length)}`
-    : `/${pageRelativePath}`, 'https://leei.site/');
+    : `/${pageRelativePath}`, 'https://leeei.site/');
 
   for (const match of html.matchAll(/\b(?:href|src)=["']([^"']+)["']/gi)) {
     const reference = match[1].trim();
@@ -94,7 +94,7 @@ for (const htmlFile of htmlFiles) {
       continue;
     }
 
-    if (url.hostname !== 'leei.site') continue;
+    if (url.hostname !== 'leeei.site') continue;
     if (!resolvePublicPath(url.pathname)) {
       const key = url.pathname;
       if (!missingLinks.has(key)) missingLinks.set(key, new Set());

@@ -1,6 +1,6 @@
 # Lee's SecLab
 
-这是 [leei.site](https://leei.site/) 的 Hexo 源码仓库。站点使用 Hexo 7、Redefine 2.9 和 GitHub Actions 构建，并由 GitHub Pages 发布；自定义域名经 Cloudflare 代理访问。
+这是 [leeei.site](https://leeei.site/) 的 Hexo 源码仓库。站点使用 Hexo 7、Redefine 2.9 和 GitHub Actions 构建，并由 GitHub Pages 发布；自定义域名经 Cloudflare 代理访问。
 
 ## 本地运行
 
