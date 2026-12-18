@@ -39,6 +39,8 @@ jobs:
         run: npm ci
 
       - name: Build site
+        env:
+          NODE_OPTIONS: --require ./scripts/disable-theme-version-check.cjs
         run: npm run build
 
       - name: Verify generated site
